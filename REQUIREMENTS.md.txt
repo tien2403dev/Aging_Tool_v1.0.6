@@ -1,0 +1,861 @@
+# Aging Performance Monitoring System — REQUIREMENTS
+
+> Trạng thái: **BASELINE v1.0 — kiến trúc và nghiệp vụ cấp cao đã được chấp thuận; chi tiết từng module phải được duyệt trước khi code**  
+> Ngày cập nhật: 2026-08-14  
+> Múi giờ nghiệp vụ: Asia/Ho_Chi_Minh  
+> Tài liệu tham chiếu: `Yield Aging 32K Monitoring Q3.xlsx`, cấu trúc project ARTs và ARTs Launcher
+
+## 1. Mục đích và nguyên tắc sử dụng tài liệu
+
+Tài liệu này là **source of truth** cấp project cho phần mềm theo dõi hiệu suất máy Aging. Tài liệu xác định kiến trúc, phạm vi, quy tắc nghiệp vụ đã chốt, lộ trình và các cổng kiểm soát trước khi phát triển.
+
+Các chức năng trong tài liệu là baseline ban đầu, không phải mô tả chi tiết cuối cùng của từng màn hình. Requirement có thể thay đổi sau khi sử dụng thực tế, nhưng thay đổi phải được ghi nhận, phân tích ảnh hưởng và có regression test.
+
+### 1.1. Quy tắc bắt buộc trước khi code mỗi module
+
+Không bắt đầu code một module chỉ dựa trên mô tả tổng quát trong tài liệu này. Trước mỗi module, AI và người phụ trách nghiệp vụ phải trao đổi và chốt tối thiểu:
+
+1. Mục tiêu và phạm vi module.
+2. File/cột đầu vào và data dictionary liên quan.
+3. Công thức, điều kiện lọc, cách nhóm và các trường hợp biên.
+4. UI: filter, bảng, biểu đồ, trạng thái loading/empty/error.
+5. Database table, query, index và ảnh hưởng dữ liệu hiện có.
+6. Luồng thread/worker và yêu cầu không block UI.
+7. Thông báo lỗi và hành vi rollback.
+8. Acceptance criteria với ví dụ dữ liệu cụ thể.
+9. Module/chức năng cũ có khả năng bị ảnh hưởng.
+10. Regression test phải chạy sau khi hoàn thành.
+
+Chỉ code sau khi người dùng xác nhận nội dung chi tiết của module. Nếu code hiện tại khác requirement, phải báo rõ khác biệt; không tự ý chọn bên nào đúng.
+
+## 2. Mục tiêu dự án
+
+Xây dựng phần mềm desktop bằng Python chạy trong mạng LAN nội bộ để:
+
+1. Import dữ liệu Aging từ hai loại file Excel PRIME và CUM vào một SQLite database dùng chung.
+2. Theo dõi hiệu suất CUM và PRIME theo thời gian, thiết bị, chamber, slot, product và scrap code.
+3. Cung cấp bảng và biểu đồ để kỹ sư không phải tổng hợp thủ công bằng Excel.
+4. Đảm bảo import đúng, có thể rollback toàn file và không phát sinh dữ liệu một phần.
+5. Giữ event time và thứ tự dữ liệu để phát triển cảnh báo sớm slot lỗi liên tiếp sau này.
+6. Triển khai tương tự ARTs: launcher nằm trên ổ mạng, core EXE được copy xuống máy local để chạy nhanh, database vẫn ở vị trí dùng chung.
+
+## 3. Phạm vi
+
+### 3.1. MVP
+
+- Launcher kiểm tra version và copy package ứng dụng xuống máy local.
+- Ứng dụng desktop Python/Qt, tổ chức theo MVC kết hợp Service, Repository và Worker.
+- SQLite database tập trung trên ổ mạng, client truy cập trực tiếp.
+- Import PRIME và CUM từ hai loại file Excel riêng.
+- Một file có thể chứa một hoặc nhiều business date.
+- Validate toàn file; một dòng sai thì không nhập bất kỳ dòng nào.
+- Nếu ngày đã tồn tại, thay thế toàn bộ dữ liệu đúng loại của ngày đó trong transaction.
+- Global import lock: bất kỳ máy kỹ sư nào cũng có thể import, nhưng chỉ một import được chạy tại một thời điểm.
+- Tab Sum.
+- Tab Yield EQP.
+- Tab Yield Slot (date).
+- Tab Yield Slot (scrap code).
+- Quản lý lịch sử import, ngày đã import, lỗi, re-import và backup.
+- Shared filter theo ngày/khoảng ngày, EQP, chamber, slot, product và scrap code tùy màn hình.
+- Heavy task không block UI.
+- Daily summary tables và index phục vụ dữ liệu lớn.
+
+### 3.2. Phát triển sau MVP
+
+- Cảnh báo sớm slot phát sinh lỗi liên tiếp.
+- Email/thông báo.
+- Tự động lấy file từ máy Aging hoặc ổ mạng.
+- Export báo cáo nâng cao.
+- Các dashboard hoặc rule mới phát sinh từ sử dụng thực tế.
+
+## 4. Người dùng và quyền
+
+| Đối tượng | Quyền cấp cao |
+|---|---|
+| Engineer | Xem dashboard, filter và tra cứu dữ liệu |
+| Import user | Có thể làm việc trên bất kỳ máy kỹ sư nào; import/re-import theo global lock |
+| Administrator | Quản lý cấu hình, xóa dữ liệu có kiểm soát, backup/restore và xử lý stale lock |
+
+Khả năng import không gắn cố định với máy server. Quyền import cụ thể theo người dùng hay được mở cho mọi kỹ sư sẽ được chốt trong module Security/Database Management.
+
+## 5. Môi trường, dữ liệu và triển khai
+
+- Hệ điều hành: Windows.
+- Mạng: LAN nội bộ.
+- PC client: cấu hình trung bình.
+- Một máy trung tâm luôn bật cả ngày, cung cấp thư mục chia sẻ chứa database, package, log chung và backup.
+- Dữ liệu dự kiến: khoảng 30.000 rows/ngày, gần 1 triệu rows/tháng.
+- Nhiều máy có thể đọc; tại một thời điểm chỉ có một import/writer.
+- Trong thời gian import, người dùng không thao tác dashboard hoặc database.
+- Client chạy EXE local nhưng truy cập trực tiếp SQLite database dùng chung qua UNC/mapped drive.
+- Thời gian lưu dữ liệu, số client đồng thời, chu kỳ backup và dung lượng ổ đĩa sẽ chốt trong phase triển khai.
+
+## 6. Kết quả phân tích tài liệu tham chiếu
+
+### 6.1. Excel mẫu
+
+| Sheet | Quan sát |
+|---|---|
+| App | Mô tả import PRIME/CUM, filter và quản lý ngày đã import |
+| Sum | CUM theo EQP; CUM/PRIME theo ngày; bảng/biểu đồ scrap |
+| Yield EQP | PRIME theo EQP và Product × EQP |
+| Yield Slot(date) | PRIME theo ngày và slot, filter EQP/chamber |
+| Yield slot(scrap code) | Fail theo slot và scrap code |
+| Data log prime | DATE, SLOT, PARTNO, LOTNO, RESULT, SCRAPCODE, QTY, EQP và các trường nguồn khác |
+| Data log Cum | TKOUTTIME, INQTY, OUTQTY, FAILQTY, EQPID, product và các cột scrap code |
+
+Excel là tài liệu tham khảo, không phải business logic tuyệt đối. Phần mềm không sao chép các công thức tham chiếu sai, hard-code EQP/product/scrap code hoặc lỗi `#DIV/0!`.
+
+### 6.2. ARTs Launcher
+
+Luồng launcher tham chiếu đã được xác nhận:
+
+1. Launcher chạy từ thư mục server/ổ mạng.
+2. Đọc `package/version.txt` và so sánh với version local.
+3. Dùng `robocopy /MIR` copy **package ứng dụng** xuống `%LOCALAPPDATA%`.
+4. Chạy Core EXE từ máy local.
+5. Không copy database xuống local.
+6. Truyền đường dẫn database dùng chung và server root qua environment variables.
+
+Project mới kế thừa nguyên tắc này nhưng đổi tên biến/config phù hợp.
+
+## 7. Quyết định và assumption hiện tại
+
+| ID | Nội dung | Trạng thái |
+|---|---|---|
+| ASM-001 | Đây là project mới; không có API/code cũ bắt buộc tương thích | Accepted |
+| ASM-002 | PRIME và CUM là hai import type độc lập | Accepted |
+| ASM-003 | Python desktop + SQLite + MVC là kiến trúc chính | Accepted |
+| ASM-004 | Client truy cập trực tiếp file SQLite dùng chung qua LAN | Accepted with known risk |
+| ASM-005 | EXE/package được copy local; database không được copy local | Accepted |
+| ASM-006 | Bất kỳ máy kỹ sư nào cũng có thể thực hiện import | Accepted |
+| ASM-007 | Chỉ một import được chạy trong toàn hệ thống tại một thời điểm | Accepted |
+| ASM-008 | Một file có thể chứa một hoặc nhiều ngày | Accepted |
+| ASM-009 | Một dòng sai làm toàn file thất bại, không nhập một phần | Accepted |
+| ASM-010 | Khoảng ngày bao gồm ngày bắt đầu và ngày kết thúc | Accepted |
+| ASM-011 | Chọn cùng ngày bắt đầu/kết thúc nghĩa là toàn bộ ngày đó | Accepted |
+| ASM-012 | Mỗi ngày xuất hiện trong file là dữ liệu đầy đủ của ngày đó | Proposed; xác nhận khi làm import |
+| ASM-013 | Danh sách EQP/product/scrap code lấy động, không hard-code trong UI | Accepted |
+| ASM-014 | Số 0 và “không có dữ liệu” là hai trạng thái khác nhau | Accepted |
+| ASM-015 | Exact Qt binding/chart library sẽ chốt trước Phase Foundation | TBD |
+
+## 8. Business rules đã chốt
+
+### 8.1. Ngày và thời gian
+
+SQLite lưu thời gian chuẩn ISO để filter/sort ổn định:
+
+- `business_date`: TEXT dạng `YYYY-MM-DD`.
+- `event_time`: TEXT dạng `YYYY-MM-DD HH:MM:SS`.
+- Không dùng chuỗi hiển thị `DD/MM` làm khóa filter.
+
+PRIME lấy từ cột `DATE` có 14 chữ số:
+
+```text
+20260701001858
+→ business_date = 2026-07-01
+→ event_time    = 2026-07-01 00:18:58
+```
+
+CUM lấy từ cột `TKOUTTIME`:
+
+```text
+2026-07-20 14:55:40
+→ business_date = 2026-07-20
+→ event_time    = 2026-07-20 14:55:40
+```
+
+### 8.2. Quy tắc chung
+
+- `date_from <= date_to`.
+- Yield/PPM tính từ tổng Qty, không lấy trung bình cộng tỷ lệ từng dòng.
+- Nếu mẫu số bằng 0, giá trị metric là `NULL`; UI hiển thị `—` hoặc “Không có dữ liệu”.
+- Qty là số nguyên không âm.
+- PRIME Result chỉ chấp nhận `PASS` hoặc `FAIL` sau normalize chữ hoa/khoảng trắng.
+- Data dictionary chính xác và quy tắc null sẽ được duyệt khi làm từng importer.
+
+### 8.3. PRIME
+
+```text
+PRIME In       = SUM(QTY)
+PRIME Pass     = SUM(QTY WHERE RESULT = PASS)
+PRIME Fail     = SUM(QTY WHERE RESULT = FAIL)
+PRIME Yield    = PRIME Pass / PRIME In × 100%
+PRIME Fail PPM = PRIME Fail / PRIME In × 1.000.000
+```
+
+- Product = 5 ký tự đầu của `PARTNO`.
+- Slot vật lý được giữ nguyên.
+- Slot 1–120 thuộc Chamber 1.
+- Slot 121–240 thuộc Chamber 2.
+- Slot ngoài 1–240 là dữ liệu không hợp lệ, trừ khi module import được duyệt thay đổi rule.
+
+### 8.4. CUM
+
+```text
+CUM In       = SUM(INQTY)
+CUM Out      = SUM(OUTQTY)
+CUM Fail     = SUM(FAILQTY)
+CUM Yield    = CUM Out / CUM In × 100%
+CUM Fail PPM = CUM Fail / CUM In × 1.000.000
+```
+
+- CUM Fail dùng trực tiếp `FAILQTY`, không tự thay bằng `INQTY - OUTQTY`.
+- Cách xử lý khi `INQTY - OUTQTY != FAILQTY` sẽ được chốt trong module CUM Import.
+- Các cột scrap code dạng wide trong Excel được normalize thành child rows trong database.
+
+### 8.5. Scrap Qty và Scrap PPM
+
+Mỗi màn hình phải hỗ trợ cả Qty và PPM theo phạm vi group/filter của chính màn hình:
+
+```text
+Scrap X Qty = SUM(QTY lỗi X trong group)
+Scrap X PPM = Scrap X Qty / Tổng In của cùng group × 1.000.000
+```
+
+Ví dụ tại EQP A, Slot 5 trong khoảng ngày đã chọn:
+
+```text
+Scrap 3346 Qty = SUM(QTY lỗi 3346 tại EQP A, Slot 5)
+Scrap 3346 PPM = Scrap 3346 Qty / Tổng PRIME In tại EQP A, Slot 5 × 1.000.000
+```
+
+## 9. Import và re-import
+
+### 9.1. Quy tắc transaction
+
+- File có thể chứa một hoặc nhiều business date.
+- Validate toàn bộ file trước khi xóa dữ liệu đang có.
+- Chỉ cần một dòng sai: batch `FAILED`, không ghi fact/summary mới.
+- Khi file hợp lệ, mở một transaction cho toàn bộ file.
+- Lấy tập ngày xuất hiện trong file.
+- Xóa fact/summary của đúng `import_type` và đúng các ngày đó.
+- Bulk insert dữ liệu mới và rebuild summary của các ngày bị ảnh hưởng.
+- Chỉ `COMMIT` sau khi fact và summary đều thành công.
+- Bất kỳ lỗi nào trước commit phải `ROLLBACK`; dữ liệu cũ còn nguyên.
+- Re-import PRIME không xóa CUM cùng ngày và ngược lại.
+- Không commit từng row.
+
+### 9.2. Global import lock
+
+- Mọi máy có thể yêu cầu import nhưng chỉ một `GLOBAL_IMPORT_LOCK` được tồn tại.
+- Lock chứa batch id, machine name, Windows user, process id, thời gian lấy lock, heartbeat và thời gian hết hạn.
+- Máy khác bấm import phải nhận thông tin import đang chạy và không được ghi database.
+- Trong lúc import, các client không thao tác dashboard; ứng dụng nên phát hiện trạng thái lock và disable Apply Filter/Import.
+- Lock phải được release khi thành công hoặc thất bại.
+- Stale lock do crash/mất mạng chỉ được tự hết hạn hoặc Admin giải phóng theo quy trình được duyệt.
+
+### 9.3. Local staging
+
+- Excel được đọc/normalize vào staging cục bộ hoặc cấu trúc tạm kiểm soát được trên máy import.
+- Không ghi từng dòng trực tiếp vào database mạng trong giai đoạn validate.
+- Staging phải tránh load dataset lớn toàn bộ vào RAM.
+- Sau khi toàn file hợp lệ, insert sang database dùng chung theo batch trong một transaction.
+
+## 10. Functional requirements
+
+### FR-LAUNCH — Launcher và cập nhật
+
+- FR-LAUNCH-001: Launcher chạy từ vị trí dùng chung trên ổ mạng.
+- FR-LAUNCH-002: So sánh server/local `version.txt`.
+- FR-LAUNCH-003: Chỉ copy `package` xuống `%LOCALAPPDATA%`; không copy database.
+- FR-LAUNCH-004: Không update Core EXE khi Core đang chạy.
+- FR-LAUNCH-005: Truyền database path/server root bằng config hoặc environment variables.
+- FR-LAUNCH-006: Core EXE chạy với working directory local.
+- FR-LAUNCH-007: Lỗi update phải có thông báo dễ hiểu và log theo machine.
+
+### FR-IMP — Import dữ liệu
+
+- FR-IMP-001: Người dùng chọn PRIME hoặc CUM và file Excel tương ứng.
+- FR-IMP-002: Bất kỳ máy được phép nào cũng có thể import sau khi lấy global lock.
+- FR-IMP-003: Validate extension, sheet/header, kiểu dữ liệu, required field, date/time và business rule.
+- FR-IMP-004: Một dòng sai làm rollback toàn file và cung cấp danh sách lỗi có source row.
+- FR-IMP-005: Hỗ trợ file một ngày hoặc nhiều ngày.
+- FR-IMP-006: Re-import thay thế dữ liệu đúng loại của mọi ngày trong file.
+- FR-IMP-007: Heavy work chạy trong worker, không block UI.
+- FR-IMP-008: Trạng thái batch: `PENDING`, `VALIDATING`, `IMPORTING`, `AGGREGATING`, `SUCCEEDED`, `FAILED`, `CANCELLED`.
+- FR-IMP-009: Lưu file name, SHA-256, type, date range/list, row counts, machine, user, timestamps và lỗi.
+- FR-IMP-010: Dữ liệu chưa commit không xuất hiện như một import thành công.
+
+### FR-SUM — Tab Sum
+
+- FR-SUM-001: CUM theo từng EQP trong khoảng ngày: In, Out, Fail Qty, Fail PPM, Yield.
+- FR-SUM-002: Biểu đồ CUM theo EQP.
+- FR-SUM-003: CUM theo từng ngày của EQP được chọn, gồm metric tổng và scrap Qty/PPM.
+- FR-SUM-004: PRIME theo từng ngày của EQP được chọn, gồm In, Pass, Fail, Yield, Fail PPM và scrap Qty/PPM.
+- FR-SUM-005: Chi tiết cột, chart, series, scale, Top N và empty-date behavior phải chốt trước khi code module.
+
+### FR-EQP — Tab Yield EQP
+
+- FR-EQP-001: PRIME theo từng EQP trong ngày/khoảng ngày: In, Pass, Fail, Fail PPM, Yield.
+- FR-EQP-002: Dynamic scrap code trong phạm vi lọc, hiển thị Qty và PPM.
+- FR-EQP-003: Bảng/biểu đồ PRIME theo EQP.
+- FR-EQP-004: Ma trận Yield PRIME theo Product × EQP.
+- FR-EQP-005: Chi tiết presentation và Top N phải chốt trước module.
+
+### FR-SLOT-DATE — Tab Yield Slot (date)
+
+- FR-SLOT-DATE-001: Filter tối thiểu: ngày/khoảng ngày, EQP, chamber.
+- FR-SLOT-DATE-002: Slot giữ số vật lý 1–240.
+- FR-SLOT-DATE-003: Chamber 1 chỉ có slot 1–120; Chamber 2 chỉ có slot 121–240.
+- FR-SLOT-DATE-004: Bảng theo ngày và slot gồm In, Pass, Fail, Yield.
+- FR-SLOT-DATE-005: Không tải raw rows lớn về UI để tạo chart.
+
+### FR-SLOT-SCRAP — Tab Yield Slot (scrap code)
+
+- FR-SLOT-SCRAP-001: Filter: ngày/khoảng ngày, EQP, chamber và scrap code.
+- FR-SLOT-SCRAP-002: Bảng theo slot: In, Pass, Fail, Yield, scrap Qty và scrap PPM.
+- FR-SLOT-SCRAP-003: Biểu đồ fail theo slot/scrap code.
+- FR-SLOT-SCRAP-004: Top N/OTHER hoặc series selection sẽ chốt trước module.
+
+### FR-DBM — Database Management
+
+- FR-DBM-001: Hiển thị batch, file, loại import, các ngày, trạng thái và row counts.
+- FR-DBM-002: Hiển thị machine/user đang giữ import lock.
+- FR-DBM-003: Hỗ trợ xem lỗi import theo source row.
+- FR-DBM-004: Xóa/re-import phải có audit log.
+- FR-DBM-005: Backup/restore dùng quy trình an toàn; không copy nóng file `.db` tùy tiện.
+- FR-DBM-006: Hỗ trợ kiểm tra database integrity và schema version.
+
+## 11. Non-functional requirements
+
+### NFR-CORRECTNESS
+
+- Công thức phải có unit test và golden dataset do người dùng xác nhận.
+- Dashboard phải reconcile về raw data với cùng filter.
+- Không trung bình cộng Yield/PPM để tạo metric tổng.
+- Một file import là all-or-nothing.
+- PRIME/CUM re-import không tác động chéo.
+- Tập ngày bị thay thế phải đúng với ngày parse từ file.
+
+### NFR-SQLITE-NETWORK
+
+- Database dùng chung có một đường dẫn cấu hình thống nhất; ưu tiên UNC path ổn định.
+- Không dùng `journal_mode=WAL` khi nhiều máy mở database qua network filesystem.
+- Baseline connection pragmas: `journal_mode=DELETE`, `synchronous=FULL`, `foreign_keys=ON`, `busy_timeout=60000`; giá trị cuối cùng phải benchmark.
+- Mỗi thread/worker tạo connection riêng và đóng connection đúng hạn.
+- Không chia sẻ một `sqlite3.Connection` giữa UI thread và worker.
+- Read transaction/query phải ngắn; không giữ cursor/transaction khi người dùng không còn cần kết quả.
+- Mọi write đi qua service/repository và global import lock.
+- Mất mạng, database locked và crash phải được test trước triển khai.
+
+### NFR-PERFORMANCE
+
+Mục tiêu ban đầu; cần benchmark trên PC và LAN thật:
+
+- Cửa sổ chính hiển thị trong ≤ 3 giây, không chờ khởi tạo toàn bộ chart/tab.
+- Dashboard phổ biến từ summary table ≤ 2 giây ở p95.
+- Chuyển tab đã khởi tạo ≤ 500 ms nếu không query mới.
+- Import 30.000 rows ≤ 2 phút trong điều kiện mạng mục tiêu.
+- Không load million-row raw dataset vào RAM hoặc QTableView.
+- Insert theo batch trong một transaction; không commit từng row.
+- Lazy-load tab/chart và chỉ render dữ liệu đã aggregate.
+- Benchmark tối thiểu ở quy mô 1, 12 và 36 triệu rows nếu retention yêu cầu.
+
+### NFR-RESPONSIVENESS
+
+- Đọc Excel, SQLite query, import, export và chart preparation không chạy trên UI thread.
+- UI phải có progress, trạng thái lock, retry và lỗi dễ hiểu.
+- Response cũ phải bị bỏ qua nếu filter đã thay đổi.
+- Không dùng auto-resize toàn bộ row/column trên bảng dữ liệu lớn.
+
+### NFR-MAINTAINABILITY
+
+- UI/View không chứa SQL hoặc business formula.
+- Controller chỉ điều phối; không thay Service/Repository.
+- Business rules thuộc Service/Domain; SQL thuộc Repository.
+- Worker gọi Service; không duplicate business logic trong Worker.
+- Database migration có version; không sửa production schema thủ công.
+- Sửa bug theo minimal change; refactor ngoài phạm vi tách riêng.
+- Không đổi interface đã ổn định nếu không có migration và regression plan.
+
+### NFR-RELIABILITY / SECURITY
+
+- Database, journal và thư mục phải nằm trên filesystem/share hỗ trợ locking phù hợp; rủi ro SQLite qua mạng được chấp nhận và phải test trên hạ tầng thật.
+- Backup dùng SQLite backup API hoặc quy trình đã bảo đảm không có transaction đang chạy.
+- Có restore drill và kiểm tra `PRAGMA integrity_check` theo lịch phù hợp.
+- Log không ghi mật khẩu hoặc toàn bộ dữ liệu nhạy cảm.
+- Quyền share/import theo user sẽ được chốt trong module triển khai/security.
+
+## 12. Kiến trúc tổng thể
+
+Kiến trúc được chấp thuận: **Python Desktop + MVC + Direct Shared SQLite + ARTs-style Launcher**.
+
+```mermaid
+flowchart TD
+    NET["Network share\nlauncher + package + database"] --> LA["Launcher máy A"]
+    NET --> LB["Launcher máy B"]
+    LA --> A["Core EXE local A"]
+    LB --> B["Core EXE local B"]
+    A --> DB[("Shared SQLite")]
+    B --> DB
+    A --> LOCK["Global import lock"]
+    B --> LOCK
+```
+
+### 12.1. Thành phần
+
+1. **Launcher**: version check, copy package local, truyền config, khởi chạy Core EXE.
+2. **View**: PyQt/PySide windows, tabs, dialogs, tables, charts.
+3. **Controller**: nhận signal từ View, validate input cấp UI, gọi Worker/Service và cập nhật View.
+4. **Service**: business logic PRIME/CUM/import/summary/filter/backup.
+5. **Repository**: SQLite SQL, transaction, mapping row/model.
+6. **Worker**: chạy Excel/query/import/export ngoài UI thread.
+7. **SQLite shared database**: fact, summary, master, import lock, batch và audit.
+8. **Local staging**: dữ liệu import tạm trên máy thực hiện import.
+
+### 12.2. Ranh giới MVC
+
+```mermaid
+flowchart LR
+    V["View"] --> C["Controller"]
+    C --> W["Worker"]
+    W --> S["Service"]
+    S --> R["Repository"]
+    R --> DB[("SQLite")]
+    S --> M["Model / DTO"]
+```
+
+- View không import `sqlite3` và không viết SQL.
+- Repository không truy cập widget.
+- Service không phụ thuộc cửa sổ/dialog.
+- Controller không tự tính Yield/PPM.
+
+## 13. Project structure đề xuất
+
+```text
+aging_monitor/
+├── main.py
+├── README.md
+├── REQUIREMENTS.md
+├── CHANGELOG.md
+├── pyproject.toml
+├── config/
+│   ├── settings.py
+│   └── database_config.py
+├── database/
+│   ├── connection.py
+│   ├── migrations.py
+│   ├── schema.py
+│   ├── backup.py
+│   └── integrity.py
+├── models/
+│   ├── import_models.py
+│   ├── prime_models.py
+│   ├── cum_models.py
+│   ├── filter_models.py
+│   └── report_models.py
+├── repositories/
+│   ├── import_repository.py
+│   ├── prime_repository.py
+│   ├── cum_repository.py
+│   ├── summary_repository.py
+│   └── master_repository.py
+├── services/
+│   ├── import_lock_service.py
+│   ├── prime_import_service.py
+│   ├── cum_import_service.py
+│   ├── summary_service.py
+│   ├── yield_service.py
+│   └── database_management_service.py
+├── controllers/
+│   ├── main_controller.py
+│   ├── import_controller.py
+│   ├── sum_controller.py
+│   ├── yield_eqp_controller.py
+│   ├── yield_slot_date_controller.py
+│   └── yield_slot_scrap_controller.py
+├── views/
+│   ├── main_window.py
+│   ├── tabs/
+│   └── dialogs/
+├── widgets/
+│   ├── charts/
+│   ├── filters/
+│   └── tables/
+├── workers/
+│   ├── import_worker.py
+│   ├── query_worker.py
+│   └── export_worker.py
+├── utils/
+├── tests/
+│   ├── unit/
+│   ├── integration/
+│   ├── regression/
+│   ├── performance/
+│   └── fixtures/golden/
+├── launcher/
+│   ├── main.py
+│   ├── controllers/
+│   ├── services/
+│   └── ui/
+├── tasks/
+├── installer/
+└── scripts/
+```
+
+Tên file có thể điều chỉnh khi tạo project, nhưng ranh giới trách nhiệm không được gộp lại nếu chưa trao đổi.
+
+## 14. Data flow
+
+### 14.1. Launcher
+
+```mermaid
+flowchart TD
+    A["Mở launcher từ ổ mạng"] --> B["So sánh version"]
+    B -->|Cũ/thiếu| C["Copy package xuống LOCALAPPDATA"]
+    B -->|Mới nhất| D["Giữ package local"]
+    C --> E["Truyền shared DB path"]
+    D --> E
+    E --> F["Chạy Core EXE local"]
+```
+
+### 14.2. Import
+
+```mermaid
+flowchart TD
+    A["Chọn PRIME/CUM Excel"] --> B["Acquire global import lock"]
+    B --> C["Parse + validate toàn file local"]
+    C -->|Có lỗi| D["FAILED + release lock"]
+    C -->|Hợp lệ| E["Lấy tập business date"]
+    E --> F["BEGIN transaction shared DB"]
+    F --> G["Delete đúng type + ngày"]
+    G --> H["Bulk insert fact + scrap"]
+    H --> I["Rebuild affected summaries"]
+    I --> J["COMMIT"]
+    J --> K["SUCCEEDED + release lock"]
+```
+
+### 14.3. Dashboard
+
+1. View gửi filter sang Controller.
+2. Controller tạo QueryWorker và request id.
+3. Worker gọi Service/Repository bằng connection riêng.
+4. Repository ưu tiên summary table/index; không kéo raw rows nếu không cần.
+5. Worker trả DTO nhỏ.
+6. Controller bỏ kết quả stale nếu filter đã thay đổi.
+7. View cập nhật bảng/chart trên UI thread.
+
+## 15. Database schema baseline
+
+Schema chi tiết chỉ được khóa sau khi có file PRIME/CUM thực tế và data dictionary.
+
+### 15.1. System/master/import
+
+| Table | Mục đích | Cột chính dự kiến |
+|---|---|---|
+| `schema_version` | Version migration | version, applied_at |
+| `app_setting` | Cấu hình dùng chung | key, value, updated_at |
+| `equipment_master` | EQP động | id, code, display_name, is_active |
+| `product_master` | Product động | id, code, display_name, is_active |
+| `scrap_code_master` | Scrap code động | code, description, is_active |
+| `import_lock` | Singleton global lock | lock_name, batch_id, machine_name, windows_user, process_id, acquired_at, heartbeat_at, expires_at |
+| `import_batch` | Lịch sử import | id TEXT, import_type, file_name, sha256, status, counts, machine/user, timestamps, error |
+| `import_batch_date` | Các ngày thuộc batch | batch_id, business_date |
+| `import_error` | Dòng lỗi validate/import | batch_id, source_row_no, error_code, error_detail |
+| `audit_log` | Xóa/re-import/admin action | actor, machine, action, entity, before_json, after_json, created_at |
+
+### 15.2. `prime_result`
+
+- `id INTEGER PRIMARY KEY`.
+- `batch_id TEXT NOT NULL`.
+- `source_row_no INTEGER NOT NULL`.
+- `source_file_name TEXT`.
+- `business_date TEXT NOT NULL` — ISO `YYYY-MM-DD`.
+- `event_time TEXT NOT NULL` — ISO `YYYY-MM-DD HH:MM:SS`.
+- `equipment_id INTEGER NOT NULL`.
+- `slot_no INTEGER NOT NULL` — vật lý 1–240.
+- `chamber_no INTEGER NOT NULL` — 1 hoặc 2.
+- `part_no TEXT NOT NULL`.
+- `product_id INTEGER`.
+- `lot_no TEXT`.
+- `interface TEXT`.
+- `result TEXT NOT NULL` — PASS/FAIL.
+- `scrap_code TEXT`.
+- `qty INTEGER NOT NULL`.
+
+Constraints dự kiến: `qty >= 0`, `slot_no BETWEEN 1 AND 240`, `chamber_no IN (1,2)`, `result IN ('PASS','FAIL')`, unique `(batch_id, source_row_no)`.
+
+### 15.3. `cum_result`
+
+- `id INTEGER PRIMARY KEY`.
+- `batch_id TEXT NOT NULL`.
+- `source_row_no INTEGER NOT NULL`.
+- `business_date TEXT NOT NULL`.
+- `event_time TEXT NOT NULL` — parse từ TKOUTTIME.
+- `lot_id TEXT`.
+- `product_id INTEGER`.
+- `equipment_id INTEGER NOT NULL`.
+- `in_qty INTEGER NOT NULL`.
+- `out_qty INTEGER NOT NULL`.
+- `fail_qty INTEGER NOT NULL` — dùng trực tiếp FAILQTY.
+
+### 15.4. `cum_result_scrap`
+
+- `cum_result_id INTEGER NOT NULL`.
+- `scrap_code TEXT NOT NULL`.
+- `fail_qty INTEGER NOT NULL`.
+- Primary key `(cum_result_id, scrap_code)`.
+
+### 15.5. Daily summary
+
+- `prime_daily_equipment_summary`.
+- `prime_daily_equipment_product_summary`.
+- `prime_daily_slot_summary`.
+- `prime_daily_slot_scrap_summary`.
+- `cum_daily_equipment_summary`.
+- `cum_daily_equipment_scrap_summary`.
+
+Fact table là nguồn đúng cuối cùng; summary có thể rebuild và chỉ phục vụ performance.
+
+### 15.6. Index baseline
+
+- `prime_result (business_date, equipment_id)`.
+- `prime_result (business_date, equipment_id, chamber_no, slot_no)`.
+- `prime_result (business_date, equipment_id, product_id)`.
+- `prime_result (business_date, equipment_id, scrap_code, slot_no)`.
+- `prime_result (equipment_id, slot_no, event_time, id)` cho cảnh báo tương lai.
+- `cum_result (business_date, equipment_id)`.
+- `cum_result (business_date, equipment_id, product_id)`.
+- `cum_result_scrap (scrap_code, cum_result_id)`.
+- Index/unique cho batch, date và active import lock.
+
+SQLite không có partition table native như server database; chỉ thêm index/summary sau khi kiểm tra query plan. Không tạo index dư thừa làm chậm import.
+
+## 16. Internal module contracts
+
+Project không dùng Backend API trong baseline. Các ranh giới nội bộ dự kiến:
+
+- `DatabaseConnectionFactory`: tạo connection theo thread và áp dụng pragma.
+- `MigrationService`: kiểm tra/nâng schema version.
+- `ImportLockService`: acquire, heartbeat, release, recover stale lock.
+- `PrimeImportService`: validate, normalize, stage và replace PRIME.
+- `CumImportService`: validate, normalize, stage và replace CUM.
+- `SummaryService`: rebuild summary theo type + affected dates.
+- `YieldService`: công thức và DTO cho dashboard.
+- Repository classes: SQL-only data access.
+- Controllers: điều phối View ↔ Worker/Service.
+
+Signature chi tiết của từng contract phải chốt trước khi triển khai module, tránh đổi interface tùy tiện.
+
+## 17. Bottleneck và biện pháp
+
+| Rủi ro | Nguyên nhân | Biện pháp |
+|---|---|---|
+| Mở app chậm | Copy package mỗi lần, import chart/data nặng | Version check; chỉ copy khi cần; lazy tab/chart/import |
+| Import tốn RAM | Đọc toàn bộ Excel | Streaming/chunk + local staging |
+| Import qua LAN chậm | Ghi/commit từng row | Validate local; batch insert; một transaction |
+| Database locked | Nhiều máy ghi hoặc query dài | Global lock, busy timeout, query ngắn, disable thao tác khi import |
+| Network locking không ổn định | SQLite file qua SMB/network share | DELETE journal, FULL sync, test LAN thật, backup/integrity check |
+| Query tháng/năm chậm | Scan fact hàng triệu rows | Daily summary, composite index, EXPLAIN QUERY PLAN |
+| DB phình | Wide scrap columns/index dư | Normalize scrap; index có chọn lọc; retention/archiving TBD |
+| UI treo | SQLite/Excel/chart trên UI thread | Worker riêng và DTO nhỏ |
+| Table chậm | SetModel/resize trên dataset lớn | Pagination/virtual model; không resize toàn dataset |
+| Chart chậm | Quá nhiều ngày/slot/scrap series | Filter, Top N/selection, reuse chart, lazy render |
+| Re-import mất dữ liệu | Xóa trước validate/commit lỗi | Validate local; atomic transaction; rollback |
+| Hai máy import cùng lúc | Chỉ dựa thỏa thuận người dùng | Central global import lock + stale recovery |
+| Dữ liệu ngày không đầy đủ | Replace toàn ngày bằng partial file | Xác nhận completeness; validation/reconciliation rule |
+| Sai cảnh báo tương lai | Mất event order | Lưu event_time, source_row_no, slot, batch id |
+
+## 18. Development roadmap và module gates
+
+Mỗi phase/module dưới đây phải thực hiện Module Discussion Gate ở mục 1.1 trước khi code.
+
+### Phase 0 — Baseline và golden data
+
+- Duyệt baseline requirement/architecture.
+- Nhận file PRIME/CUM thực tế.
+- Chốt data dictionary và file completeness.
+- Tạo golden dataset và expected totals.
+
+**Exit:** Input mapping và expected results được người dùng xác nhận.
+
+### Phase 1 — Foundation, MVC và Launcher
+
+- Chốt PyQt5/PySide6, chart library và Python version.
+- Tạo project skeleton MVC/Service/Repository/Worker.
+- Logging/config/error handling.
+- Launcher version check/copy local/config truyền vào Core.
+- Main window và lazy tab shell.
+
+**Exit:** Core chạy local từ launcher, mở nhanh và đọc đúng shared DB path.
+
+### Phase 2 — SQLite foundation
+
+- Connection factory theo thread.
+- Pragma baseline và network-path validation.
+- Schema/migration/version.
+- Global import lock + heartbeat/stale recovery.
+- Import/audit tables.
+- Backup/integrity utilities baseline.
+
+**Exit:** Hai máy không thể cùng chiếm import lock; migration và rollback test đạt.
+
+### Phase 3 — Shared import framework
+
+- File selection, batch lifecycle, SHA-256.
+- Local staging/chunk reader.
+- Validation error model.
+- Multi-date replace transaction.
+- Progress/cancel/error UI.
+
+**Exit:** File giả lập all-or-nothing và dữ liệu cũ còn nguyên khi lỗi.
+
+### Phase 4 — PRIME Import
+
+- Chốt exact columns/types/null rules.
+- Parse DATE, product, chamber, slot, result, scrap.
+- Bulk insert PRIME.
+- PRIME daily summaries và regression tests.
+
+### Phase 5 — CUM Import
+
+- Chốt exact columns/types/null/reconciliation rules.
+- Parse TKOUTTIME.
+- Dùng FAILQTY trực tiếp.
+- Normalize wide scrap columns.
+- CUM daily summaries và regression tests.
+
+### Phase 6 — Database Management
+
+- Import history/date list/error details.
+- Lock status/admin recovery.
+- Controlled delete/re-import.
+- Backup/restore/integrity UI hoặc task.
+
+### Phase 7 — Shared filters và query infrastructure
+
+- Date range/single date, EQP, chamber, slot, product, scrap.
+- Dynamic filter options.
+- Worker query, stale-request handling và table model.
+- Query-plan/performance baseline.
+
+### Phase 8 — Tab Sum
+
+- CUM by EQP.
+- CUM daily by selected EQP.
+- PRIME daily by selected EQP.
+- Scrap Qty/PPM, bảng và biểu đồ.
+
+### Phase 9 — Tab Yield EQP
+
+- PRIME by EQP.
+- Dynamic scrap Qty/PPM.
+- Product × EQP Yield.
+- Bảng/biểu đồ và zero-data behavior.
+
+### Phase 10 — Tab Yield Slot (date)
+
+- EQP/chamber/date filters.
+- Slot vật lý 1–240.
+- Daily In/Pass/Fail/Yield by slot.
+- Table/chart performance.
+
+### Phase 11 — Tab Yield Slot (scrap code)
+
+- Slot × scrap Qty/PPM.
+- Top N/selection rule.
+- Bảng/biểu đồ và export nếu được duyệt.
+
+### Phase 12 — Hardening và triển khai
+
+- Benchmark 1/12/36 triệu rows theo retention.
+- Nhiều máy đọc, một máy import, lock/crash/mất mạng.
+- Launcher update/rollback.
+- PyInstaller onedir, installer/shortcut/uninstaller.
+- Share permission, backup/restore, log rotation và user guide.
+
+### Phase 13 — Cảnh báo sớm slot
+
+- Chốt định nghĩa “liên tiếp”, reset condition, threshold, dedup và acknowledge.
+- Rule engine dựa trên event order.
+- Alarm UI và notification/email nếu được duyệt.
+
+## 19. Test strategy và regression gate
+
+### 19.1. Golden dataset tối thiểu
+
+- File PRIME/CUM một ngày và nhiều ngày.
+- PASS/FAIL; scrap hợp lệ, trống và không biết.
+- Nhiều EQP/product/chamber/slot.
+- Boundary slot 1, 120, 121, 240 và ngoài phạm vi.
+- CUM có nhiều scrap code trên một row.
+- Duplicate file/hash và re-import cùng ngày.
+- Một dòng sai ở đầu/giữa/cuối file.
+- `In = 0`.
+- Import lỗi sau khi đã bắt đầu transaction.
+- Hai máy cùng yêu cầu import.
+- Mất mạng/crash/stale lock.
+
+### 19.2. Regression test sau mỗi feature
+
+1. Tổng row/In/Pass/Out/Fail của golden file không thay đổi ngoài requirement đã duyệt.
+2. Một dòng sai không ghi bất kỳ fact/summary mới nào.
+3. Re-import không nhân đôi dữ liệu và không làm mất dữ liệu cũ nếu thất bại.
+4. PRIME/CUM cùng ngày không xóa chéo.
+5. File nhiều ngày thay đúng tập ngày.
+6. Filter một ngày và khoảng ngày inclusive cho tổng đúng.
+7. Tổng theo EQP/ngày/product/slot/scrap reconcile.
+8. Yield/PPM tính từ tổng và xử lý mẫu số 0.
+9. Slot 120/121 phân chamber đúng.
+10. Chỉ một máy giữ import lock.
+11. Mỗi worker dùng connection riêng; UI không treo.
+12. Query sử dụng summary/index phù hợp trên benchmark dataset.
+13. Launcher không copy database xuống local.
+
+### 19.3. Definition of Done cho module
+
+- Requirement chi tiết đã được người dùng duyệt.
+- Code flow liên quan đã được trace trước khi sửa.
+- Unit/integration/regression tests đạt.
+- Golden totals reconcile.
+- UI loading/empty/error đã kiểm tra.
+- Performance/query plan đạt mục tiêu của module.
+- Không có refactor ngoài phạm vi không được duyệt.
+- Requirement/decision log/changelog được cập nhật nếu có thay đổi.
+
+## 20. Change control
+
+- Requirement được phép thay đổi để phù hợp sử dụng thực tế.
+- Mỗi thay đổi phải ghi requirement cũ, requirement mới, lý do, module ảnh hưởng và regression plan.
+- Thay đổi business formula hoặc import policy phải có golden expected result mới.
+- Thay đổi schema phải có migration và rollback plan.
+- Bugfix ưu tiên minimal change.
+- Không tự mở rộng module hoặc refactor phần không liên quan.
+- Sau khi module đã ổn định, thay đổi phải đánh giá regression trước khi code.
+
+Version gợi ý:
+
+```text
+v1.0  Baseline kiến trúc và chức năng chính
+v1.x  Chốt/điều chỉnh module trong MVP
+v2.0  Cảnh báo sớm hoặc thay đổi lớn
+```
+
+## 21. Decision log
+
+| Date | ID | Decision | Status |
+|---|---|---|---|
+| 2026-08-14 | DEC-001 | Python desktop + SQLite direct access + MVC | Accepted |
+| 2026-08-14 | DEC-002 | Launcher copy package/EXE local; database giữ trên network share | Accepted |
+| 2026-08-14 | DEC-003 | Bất kỳ máy kỹ sư nào cũng có thể import; global one-import-at-a-time | Accepted |
+| 2026-08-14 | DEC-004 | PRIME/CUM là hai loại file và dữ liệu độc lập | Accepted |
+| 2026-08-14 | DEC-005 | File một hoặc nhiều ngày; replace đúng loại + tập ngày trong transaction | Accepted |
+| 2026-08-14 | DEC-006 | Một dòng sai làm toàn file thất bại | Accepted |
+| 2026-08-14 | DEC-007 | PRIME date/time từ DATE 14 chữ số | Accepted |
+| 2026-08-14 | DEC-008 | CUM date/time từ TKOUTTIME; Fail dùng FAILQTY | Accepted |
+| 2026-08-14 | DEC-009 | Scrap hiển thị cả Qty và PPM | Accepted |
+| 2026-08-14 | DEC-010 | Slot vật lý 1–120 = Chamber 1; 121–240 = Chamber 2 | Accepted |
+| 2026-08-14 | DEC-011 | Chi tiết từng module phải trao đổi và được duyệt trước khi code | Accepted |
+
+## 22. Điều kiện bắt đầu code
+
+Baseline này cho phép bắt đầu **Phase 0 — Golden Data**. Chưa tự động cho phép code toàn bộ MVP.
+
+Trước mỗi phase/module:
+
+1. Thực hiện Module Discussion Gate ở mục 1.1.
+2. Cập nhật các mục TBD liên quan.
+3. Người dùng xác nhận acceptance criteria.
+4. Chỉ sau đó mới code module theo phạm vi đã duyệt.
+

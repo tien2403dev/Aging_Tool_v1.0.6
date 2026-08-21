@@ -1,0 +1,44 @@
+## Before modifying code
+
+1. Read PROJECT_CONTEXT.md.
+2. Read relevant REQUIREMENTS.md sections.
+3. Check DECISIONS.md.
+4. Trace current implementation.
+5. Identify affected modules.
+6. Do not modify code yet if requirement is ambiguous.
+
+## Modification rules
+
+- Minimal change.
+- No unrelated refactoring.
+- Preserve existing APIs unless required.
+- Do not move SQL into UI.
+- Do not load large datasets unnecessarily.
+- Check database indexes for large queries.
+- Heavy work must not block PyQt UI thread.
+
+## Bug fixing
+
+Always identify root cause before applying fix.
+
+Do not use workaround unless explicitly approved.
+
+## After modification
+
+Check regression impact on:
+- existing features
+- database
+- UI
+- performance
+- email/report
+
+Documentation policy:
+
+- Không yêu cầu user cập nhật documentation trước khi thảo luận feature.
+- Requirement mới được trao đổi trong conversation trước.
+- Chỉ sau khi user xác nhận feature/logic đã chốt hoặc test OK,
+  hãy xác định tài liệu nào cần cập nhật.
+- Không ghi requirement thử nghiệm hoặc chưa được xác nhận
+  vào REQUIREMENTS.md.
+- Bug fix không thay đổi business rule thì không sửa REQUIREMENTS.md.
+- Khi code luôn phải đưa ra phương án tối uu nhất để tốc độ xử lý nhanh nhất với dữ liệu lớn

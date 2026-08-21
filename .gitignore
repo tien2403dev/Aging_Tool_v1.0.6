@@ -1,0 +1,9 @@
+*.db
+*.sqlite
+*.sqlite3
+
+.venv/
+.idea/
+
+build/
+dist/

@@ -1,0 +1,25 @@
+14.08
+Khởi tạo project
+tạo các bảng dữ liệu
+import prime data và cum data
+=========================================
+15.08
+thêm các bảng dữ liệu cho bộ lọc
+tạo giao diện bộ lọc
+16.08
+chỉnh sửa lại giao diện bộ lọc, bỏ filter date
+tạo bảng và biểu đồ cum yield theo thời gian
+18.08
+thêm cột tier cho 2 bảng cum và prime, thêm bộ lọc tier lọc dữ liệu cum, thêm bản thống kê yield daily by eqp
+19.08
+vẽ biểu đồ cum yield daily by eqp
+tạo bảng và vẽ biểu đồ prime yield daily by eqp
+20.08
+xây dựng tab yield eqp
+xây dựng tab yield slot by date, yield slot by eqp
+21.08
+tab yield eqp: tạo bảng và biểu đồ prime yield aging by product, bảng prime yield model by scrapcode, tạo thêm bộ lọc model để vẽ biểu đồ prime yield aiging by product
+thay đôi import excel sang import log
+thay đổi cơ chế import, khi import ngày 20 mà trong file bị lẫn dòng của ngày 19 thì vẫn import các dòng ngày 19 vào database của ngày 19, nếu import lại ngày 20 thì ngày 20 sẽ bị xóa
+(ngày được chọn trên giao diện là ngày bị xóa tất cả dữ liệu nếu đã tồn tại trong db) ngoài ra sẽ kiểm tra các dòng ngày 19 bị lẫn trong file ngày 20 nếu đã tồn tại trong db ngày 19 thì
+sẽ xóa các dòng đó đi và import lại
